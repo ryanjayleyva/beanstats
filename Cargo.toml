@@ -1,0 +1,23 @@
+[package]
+name = "beanstats"
+description = "Fetch web and account analytics from Cloudflare for Between Commits and Coffee blog, without leaving the terminal."
+author = "RJ Leyva <rjleyva@tuta.io>"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+readme = "README"
+keywords = ["analytics", "cli", "cloudflare", "google-analytics"]
+homepage = "https://codeberg.org/rjl/beanstats"
+repository = "https://codeberg.org/rjl/beanstats"
+categories = ["command-line-utilities"]
+rust-version = "1.85.0"
+
+[dependencies]
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dotenvy = "0.15"
+figlet-rs = "1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
