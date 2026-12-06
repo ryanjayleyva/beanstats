@@ -1,5 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 
+use crate::stats::RankedEntry;
+
 const ENDPOINT: &str = "https://api.cloudflare.com/client/v4/graphql";
 
 pub fn fetch_web_analytics(
@@ -82,7 +84,7 @@ pub fn fetch_countries(
     token: &str,
     zone: &str,
     until: DateTime<Utc>,
-) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<RankedEntry>, Box<dyn std::error::Error>> {
     let since = until - Duration::hours(24);
     let variables = serde_json::json!({
         "zoneTag": zone,
@@ -120,15 +122,18 @@ query($zoneTag: String!, $since: Time!, $until: Time!) {
             groups
                 .iter()
                 .filter_map(|group| {
-                    let code = group["dimensions"]["clientCountryName"]
+                    let country_name = group["dimensions"]["clientCountryName"]
                         .as_str()?
                         .to_string();
                     let count = group["count"].as_u64().unwrap_or(0);
-                    Some((code, count))
+                    Some(RankedEntry {
+                        label: country_name,
+                        count,
+                    })
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    countries.sort_by_key(|a| std::cmp::Reverse(a.1));
+    countries.sort_by_key(|entry| std::cmp::Reverse(entry.count));
     Ok(countries)
 }
