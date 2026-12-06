@@ -1,53 +1,46 @@
-use crossterm::style::{Color, Stylize};
 use figlet_rs::FIGlet;
 
-/// Total width of the dashboard in terminal columns.
-pub const WIDTH: usize = 64;
+use crate::dashboard::DASHBOARD_WIDTH;
+use crate::theme::accent;
 
+const PRODUCT_NAME: &str = "BEANSTATS";
 const TAGLINE: &str = "Between Commits and Coffee Analytics";
 
-/// Claude Code orange (#D97757), with an ANSI-256 fallback for terminals
-/// that don't advertise truecolor support.
-fn orange() -> Color {
-    let truecolor = std::env::var("COLORTERM")
-        .map(|v| v == "truecolor" || v == "24bit")
-        .unwrap_or(false);
-    if truecolor {
-        Color::Rgb {
-            r: 217,
-            g: 119,
-            b: 87,
-        }
-    } else {
-        Color::AnsiValue(173)
+/// Print the orange ASCII-art logo, the tagline, and a divider, all centered
+/// within the dashboard width.
+pub fn print_banner() {
+    let logo_lines = render_logo_lines();
+    let logo_width = logo_lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let logo_indent = centering_indent(logo_width);
+    for line in &logo_lines {
+        println!("{logo_indent}{}", accent(line));
     }
+
+    println!("{}{TAGLINE}", centering_indent(TAGLINE.chars().count()));
+    println!("{}", "─".repeat(DASHBOARD_WIDTH));
 }
 
-/// Color text orange and bold, unless NO_COLOR is set.
-pub fn paint(text: &str) -> String {
-    if std::env::var_os("NO_COLOR").is_some() {
-        return text.to_string();
-    }
-    format!("{}", text.with(orange()).bold())
-}
-
-pub fn heading() {
+fn render_logo_lines() -> Vec<String> {
     let font = FIGlet::standard().expect("load standard font");
-    let figure = font.convert("BEANSTATS").expect("render heading");
-    let figure_text = figure.to_string();
-    let banner = figure_text
+    let figure = font.convert(PRODUCT_NAME).expect("render product name");
+
+    // FIGlet pads lines with trailing spaces and ends with a blank line;
+    // dropping both keeps the logo flush and avoids an empty orange row.
+    figure
+        .to_string()
         .lines()
         .map(str::trim_end)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>();
-    let banner_width = banner.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
-    let pad = " ".repeat(WIDTH.saturating_sub(banner_width) / 2);
-    for line in &banner {
-        println!("{pad}{}", paint(line));
-    }
-
-    let tagline_pad = " ".repeat(WIDTH.saturating_sub(TAGLINE.chars().count()) / 2);
-    println!("{tagline_pad}{TAGLINE}");
-    println!("{}", "─".repeat(WIDTH));
+/// Spaces needed in front of content of `content_width` to center it.
+fn centering_indent(content_width: usize) -> String {
+    " ".repeat(DASHBOARD_WIDTH.saturating_sub(content_width) / 2)
 }
