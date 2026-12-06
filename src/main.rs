@@ -15,9 +15,9 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    heading();
     dotenvy::from_path(env!("CARGO_MANIFEST_DIR").to_string() + "/.env").ok();
 
+    // Validate configuration before drawing anything
     let token = std::env::var("CLOUDFLARE_API_TOKEN").map_err(|_| "set CLOUDFLARE_API_TOKEN")?;
     let account =
         std::env::var("CLOUDFLARE_ACCOUNT_ID").map_err(|_| "set CLOUDFLARE_ACCOUNT_ID")?;
@@ -28,18 +28,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let since = until - Duration::days(i64::from(args.days));
 
     let response = api::fetch_web_analytics(&token, &account, &host, since, until)?;
-
-    let period_label = format!("Last {} days", args.days);
-    println!(
-        "{}\n{}",
-        period_label,
-        "-".repeat(period_label.chars().count())
-    );
-    stats::print_totals(&response);
-    stats::print_top_pages(&response);
-
     let countries = api::fetch_countries(&token, &zone, until)?;
-    stats::print_top_countries(&countries);
+
+    heading();
+    stats::print_dashboard(
+        &host,
+        &format!("last {} days", args.days),
+        &response,
+        &countries,
+    );
 
     Ok(())
 }
