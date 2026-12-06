@@ -1,6 +1,7 @@
 mod api;
 mod header;
 mod stats;
+mod theme;
 mod widgets;
 
 use chrono::{Duration, Utc};
