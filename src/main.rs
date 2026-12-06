@@ -9,39 +9,57 @@ mod widgets;
 
 use chrono::{Duration, Utc};
 use clap::Parser;
-use header::heading;
+
+use config::CloudflareConfig;
+use stats::AnalyticsReport;
 
 #[derive(Parser)]
 struct Args {
     /// Number of days to report on
     #[arg(long, default_value_t = 30)]
     days: u32,
+
+    /// Show sample data instead of calling Cloudflare (no credentials needed)
+    #[arg(long)]
+    demo: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    dotenvy::from_path(env!("CARGO_MANIFEST_DIR").to_string() + "/.env").ok();
 
-    // Validate configuration before drawing anything
-    let token = std::env::var("CLOUDFLARE_API_TOKEN").map_err(|_| "set CLOUDFLARE_API_TOKEN")?;
-    let account =
-        std::env::var("CLOUDFLARE_ACCOUNT_ID").map_err(|_| "set CLOUDFLARE_ACCOUNT_ID")?;
-    let host = std::env::var("CLOUDFLARE_SITE_URL").map_err(|_| "set CLOUDFLARE_SITE_URL")?;
-    let zone = std::env::var("CLOUDFLARE_ZONE_TAG").map_err(|_| "set CLOUDFLARE_ZONE_TAG")?;
+    // Gather everything before drawing, so a configuration or network error
+    // is reported cleanly instead of after a half-printed dashboard.
+    let report = if args.demo {
+        demo::sample_report(args.days)
+    } else {
+        fetch_report(args.days)?
+    };
 
-    let until = Utc::now();
-    let since = until - Duration::days(i64::from(args.days));
-
-    let response = api::fetch_web_analytics(&token, &account, &host, since, until)?;
-    let countries = api::fetch_countries(&token, &zone, until)?;
-
-    heading();
-    stats::print_dashboard(
-        &host,
-        &format!("last {} days", args.days),
-        &response,
-        &countries,
-    );
-
+    header::print_banner();
+    dashboard::print(&report);
     Ok(())
+}
+
+fn fetch_report(days: u32) -> Result<AnalyticsReport, Box<dyn std::error::Error>> {
+    let config = CloudflareConfig::from_environment()?;
+
+    let period_end = Utc::now();
+    let period_start = period_end - Duration::days(i64::from(days));
+
+    let web_analytics = api::fetch_web_analytics(
+        &config.api_token,
+        &config.account_id,
+        &config.site_host,
+        period_start,
+        period_end,
+    )?;
+    let top_countries = api::fetch_countries(&config.api_token, &config.zone_id, period_end)?;
+
+    Ok(AnalyticsReport {
+        site_host: config.site_host,
+        period_label: format!("last {days} days"),
+        totals: stats::parse_totals(&web_analytics),
+        top_pages: stats::parse_top_pages(&web_analytics),
+        top_countries,
+    })
 }
