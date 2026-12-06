@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod dashboard;
+mod demo;
 mod header;
 mod stats;
 mod theme;
