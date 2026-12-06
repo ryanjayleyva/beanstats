@@ -1,4 +1,5 @@
 mod api;
+mod config;
 mod dashboard;
 mod header;
 mod stats;
