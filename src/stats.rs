@@ -1,5 +1,5 @@
 //! The numbers the dashboard shows, and how to extract them from the
-//! Cloudflare web analytics response.
+//! Cloudflare responses. Missing or malformed data is an error, never zero.
 
 /// Everything the dashboard needs to draw one report.
 pub struct AnalyticsReport {
@@ -31,44 +31,85 @@ pub struct RankedEntry {
     pub count: u64,
 }
 
-fn first_account(response: &serde_json::Value) -> Option<&serde_json::Value> {
-    response["data"]["viewer"]["accounts"].as_array()?.first()
+fn first_account(response: &serde_json::Value) -> Result<&serde_json::Value, String> {
+    response["data"]["viewer"]["accounts"]
+        .as_array()
+        .and_then(|accounts| accounts.first())
+        .ok_or_else(|| "Cloudflare response has no account data".to_string())
 }
 
-pub fn parse_totals(response: &serde_json::Value) -> Totals {
-    let summary_group = first_account(response)
-        .and_then(|account| account["total"].as_array())
-        .and_then(|groups| groups.first());
+fn first_zone(response: &serde_json::Value) -> Result<&serde_json::Value, String> {
+    response["data"]["viewer"]["zones"]
+        .as_array()
+        .and_then(|zones| zones.first())
+        .ok_or_else(|| "Cloudflare response has no zone data".to_string())
+}
 
-    match summary_group {
-        Some(group) => Totals {
-            page_views: group["count"].as_u64().unwrap_or(0),
-            visits: group["sum"]["visits"].as_u64().unwrap_or(0),
-        },
-        None => Totals {
+fn group_list<'a>(
+    parent: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a Vec<serde_json::Value>, String> {
+    parent[key]
+        .as_array()
+        .ok_or_else(|| format!("Cloudflare response is missing \"{key}\""))
+}
+
+fn count_of(group: &serde_json::Value) -> Result<u64, String> {
+    group["count"]
+        .as_u64()
+        .ok_or_else(|| "Cloudflare response has a missing or invalid count".to_string())
+}
+
+/// Totals from the summary group. An empty summary list means the site had no
+/// traffic in the period, which is valid and gives zero totals.
+pub fn parse_totals(response: &serde_json::Value) -> Result<Totals, String> {
+    let groups = group_list(first_account(response)?, "total")?;
+    let Some(group) = groups.first() else {
+        return Ok(Totals {
             page_views: 0,
             visits: 0,
-        },
-    }
+        });
+    };
+    let visits = group["sum"]["visits"]
+        .as_u64()
+        .ok_or_else(|| "Cloudflare response has a missing or invalid visits".to_string())?;
+    Ok(Totals {
+        page_views: count_of(group)?,
+        visits,
+    })
 }
 
-pub fn parse_top_pages(response: &serde_json::Value) -> Vec<RankedEntry> {
-    let Some(page_groups) =
-        first_account(response).and_then(|account| account["topPaths"].as_array())
-    else {
-        return Vec::new();
-    };
-
-    page_groups
+pub fn parse_top_pages(response: &serde_json::Value) -> Result<Vec<RankedEntry>, String> {
+    group_list(first_account(response)?, "topPaths")?
         .iter()
-        .map(|group| RankedEntry {
-            label: group["dimensions"]["requestPath"]
+        .map(|group| {
+            let label = group["dimensions"]["requestPath"]
                 .as_str()
-                .unwrap_or("?")
-                .to_string(),
-            count: group["count"].as_u64().unwrap_or(0),
+                .ok_or_else(|| "Cloudflare response has a page without a path".to_string())?;
+            Ok(RankedEntry {
+                label: label.to_string(),
+                count: count_of(group)?,
+            })
         })
         .collect()
+}
+
+/// Countries sorted by request count, largest first.
+pub fn parse_countries(response: &serde_json::Value) -> Result<Vec<RankedEntry>, String> {
+    let mut countries = group_list(first_zone(response)?, "byCountry")?
+        .iter()
+        .map(|group| {
+            let label = group["dimensions"]["clientCountryName"]
+                .as_str()
+                .ok_or_else(|| "Cloudflare response has a country without a name".to_string())?;
+            Ok(RankedEntry {
+                label: label.to_string(),
+                count: count_of(group)?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    countries.sort_by_key(|entry| std::cmp::Reverse(entry.count));
+    Ok(countries)
 }
 
 #[cfg(test)]
@@ -85,27 +126,82 @@ mod tests {
         }] } } })
     }
 
+    fn country_response() -> serde_json::Value {
+        serde_json::json!({ "data": { "viewer": { "zones": [{
+            "byCountry": [
+                { "count": 5, "dimensions": { "clientCountryName": "Peru" } },
+                { "count": 9, "dimensions": { "clientCountryName": "Chile" } },
+            ],
+        }] } } })
+    }
+
     #[test]
     fn totals_are_read_from_the_summary_group() {
-        let totals = parse_totals(&sample_response());
+        let totals = parse_totals(&sample_response()).unwrap();
         assert_eq!((totals.page_views, totals.visits), (120, 60));
         assert_eq!(totals.pages_per_visit(), Some(2.0));
     }
 
     #[test]
-    fn missing_data_yields_zero_totals_and_no_pages() {
+    fn missing_data_is_an_error() {
         let empty = serde_json::json!({});
-        let totals = parse_totals(&empty);
+        assert!(parse_totals(&empty).is_err());
+        assert!(parse_top_pages(&empty).is_err());
+        assert!(parse_countries(&empty).is_err());
+    }
+
+    #[test]
+    fn empty_account_list_is_an_error() {
+        let response = serde_json::json!({ "data": { "viewer": { "accounts": [] } } });
+        assert!(parse_totals(&response).is_err());
+    }
+
+    #[test]
+    fn empty_summary_means_zero_traffic() {
+        let response = serde_json::json!({ "data": { "viewer": { "accounts": [{
+            "total": [], "topPaths": [],
+        }] } } });
+        let totals = parse_totals(&response).unwrap();
         assert_eq!((totals.page_views, totals.visits), (0, 0));
         assert_eq!(totals.pages_per_visit(), None);
-        assert!(parse_top_pages(&empty).is_empty());
+        assert!(parse_top_pages(&response).unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_counts_are_errors() {
+        let response = serde_json::json!({ "data": { "viewer": { "accounts": [{
+            "total": [{ "count": "many", "sum": { "visits": 1 } }],
+            "topPaths": [{ "count": 1, "dimensions": {} }],
+        }] } } });
+        assert!(parse_totals(&response).is_err());
+        assert!(parse_top_pages(&response).is_err());
+
+        let no_visits = serde_json::json!({ "data": { "viewer": { "accounts": [{
+            "total": [{ "count": 4 }],
+        }] } } });
+        assert!(parse_totals(&no_visits).is_err());
     }
 
     #[test]
     fn top_pages_keep_the_api_order() {
-        let pages = parse_top_pages(&sample_response());
+        let pages = parse_top_pages(&sample_response()).unwrap();
         let labels: Vec<&str> = pages.iter().map(|page| page.label.as_str()).collect();
         assert_eq!(labels, ["/", "/about"]);
         assert_eq!(pages[0].count, 90);
+    }
+
+    #[test]
+    fn countries_are_sorted_largest_first() {
+        let countries = parse_countries(&country_response()).unwrap();
+        let labels: Vec<&str> = countries.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["Chile", "Peru"]);
+    }
+
+    #[test]
+    fn country_without_a_name_is_an_error() {
+        let response = serde_json::json!({ "data": { "viewer": { "zones": [{
+            "byCountry": [{ "count": 5, "dimensions": {} }],
+        }] } } });
+        assert!(parse_countries(&response).is_err());
     }
 }

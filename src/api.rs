@@ -1,8 +1,18 @@
+use std::time::Duration as StdDuration;
+
 use chrono::{DateTime, Duration, Utc};
 
-use crate::stats::RankedEntry;
-
 const ENDPOINT: &str = "https://api.cloudflare.com/client/v4/graphql";
+const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+
+/// Reject an empty identifier before it reaches the API.
+fn require_nonempty(name: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{name} is empty"));
+    }
+    Ok(())
+}
 
 pub fn fetch_web_analytics(
     token: &str,
@@ -10,7 +20,9 @@ pub fn fetch_web_analytics(
     host: &str,
     since: DateTime<Utc>,
     until: DateTime<Utc>,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+) -> Result<serde_json::Value, String> {
+    require_nonempty("account id", account)?;
+    require_nonempty("site host", host)?;
     let variables = serde_json::json!({
         "accountTag": account,
         "host": host,
@@ -58,13 +70,21 @@ fn post_graphql(
     query: &str,
     variables: &serde_json::Value,
     token: &str,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+) -> Result<serde_json::Value, String> {
     let body = serde_json::json!({ "query": query, "variables": variables });
-    let response = ureq::post(ENDPOINT)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build();
+    let response = agent
+        .post(ENDPOINT)
         .set("Authorization", &format!("Bearer {token}"))
-        .send_json(&body)?;
+        .send_json(&body)
+        .map_err(describe_request_error)?;
 
-    let json: serde_json::Value = response.into_json()?;
+    let json: serde_json::Value = response
+        .into_json()
+        .map_err(|error| format!("cannot read Cloudflare response: {error}"))?;
 
     // Surface GraphQL errors from the body since Cloudflare returns 200 regardless
     if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
@@ -73,18 +93,29 @@ fn post_graphql(
             .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(format!("Cloudflare GraphQL error: {message}").into());
+        return Err(format!("Cloudflare GraphQL error: {message}"));
     }
 
     Ok(json)
 }
 
-/// Top countries by traffic over the trailing 24h window.
+/// One-line description of a failed request. Never includes the token.
+fn describe_request_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(code, _) => format!("Cloudflare returned HTTP {code}"),
+        ureq::Error::Transport(transport) => {
+            format!("cannot reach Cloudflare: {:?}", transport.kind())
+        }
+    }
+}
+
+/// Raw response for the top countries by traffic over the trailing 24h window.
 pub fn fetch_countries(
     token: &str,
     zone: &str,
     until: DateTime<Utc>,
-) -> Result<Vec<RankedEntry>, Box<dyn std::error::Error>> {
+) -> Result<serde_json::Value, String> {
+    require_nonempty("zone id", zone)?;
     let since = until - Duration::hours(24);
     let variables = serde_json::json!({
         "zoneTag": zone,
@@ -113,27 +144,30 @@ query($zoneTag: String!, $since: Time!, $until: Time!) {
 }
 "#;
 
-    let response = post_graphql(query, &variables, token)?;
-    let mut countries = response["data"]["viewer"]["zones"]
-        .as_array()
-        .and_then(|zones| zones.first())
-        .and_then(|zone| zone["byCountry"].as_array())
-        .map(|groups| {
-            groups
-                .iter()
-                .filter_map(|group| {
-                    let country_name = group["dimensions"]["clientCountryName"]
-                        .as_str()?
-                        .to_string();
-                    let count = group["count"].as_u64().unwrap_or(0);
-                    Some(RankedEntry {
-                        label: country_name,
-                        count,
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    countries.sort_by_key(|entry| std::cmp::Reverse(entry.count));
-    Ok(countries)
+    post_graphql(query, &variables, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_identifiers_are_rejected() {
+        assert!(require_nonempty("zone id", "").is_err());
+        assert!(require_nonempty("zone id", "  ").is_err());
+        assert!(require_nonempty("zone id", "abc").is_ok());
+    }
+
+    #[test]
+    fn empty_account_fails_before_any_request() {
+        let now = Utc::now();
+        let error = fetch_web_analytics("t", " ", "host", now, now).unwrap_err();
+        assert_eq!(error, "account id is empty");
+    }
+
+    #[test]
+    fn empty_zone_fails_before_any_request() {
+        let error = fetch_countries("t", "", Utc::now()).unwrap_err();
+        assert_eq!(error, "zone id is empty");
+    }
 }
