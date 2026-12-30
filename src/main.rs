@@ -35,8 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fetch_report(args.days)?
     };
 
-    header::print_banner();
-    dashboard::print(&report);
+    print!("{}", header::render_banner());
+    print!("{}", dashboard::render(&report));
     Ok(())
 }
 
