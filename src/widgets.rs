@@ -7,6 +7,12 @@ const FULL_BLOCK: char = '█';
 const PARTIAL_BLOCKS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
 const EIGHTHS_PER_CELL: usize = PARTIAL_BLOCKS.len();
 
+/// Total width of the dashboard in terminal columns.
+pub const DASHBOARD_WIDTH: usize = 64;
+
+/// Narrowest box that still has two border columns and a two-column inside.
+const MIN_BOX_WIDTH: usize = 4;
+
 /// A rectangle of text lines with a titled border, ready to print.
 pub struct TextBox {
     lines: Vec<String>,
@@ -16,9 +22,13 @@ pub struct TextBox {
 impl TextBox {
     /// Draw a border of `width` columns around `body_rows`. Rows may contain
     /// color escape codes; padding is computed from what is actually visible.
+    /// Widths below 4 are raised to 4, and a title too long for the top
+    /// border is truncated. A row wider than the box is not cut.
     pub fn new(title: &str, body_rows: &[String], width: usize) -> Self {
+        let width = width.max(MIN_BOX_WIDTH);
         let inner_width = width - 2; // minus the left and right border columns
 
+        let title = truncate_with_ellipsis(&sanitize_label(title), inner_width - 2);
         let title_label = format!(" {title} ");
         let top_rule = "─".repeat(inner_width.saturating_sub(visible_width(&title_label)));
         let mut lines = vec![format!("┌{title_label}{top_rule}┐")];
@@ -33,28 +43,43 @@ impl TextBox {
     }
 }
 
-/// Print boxes next to each other, separated by `column_gap`. Shorter boxes
-/// are padded with blank space so the columns stay aligned.
-pub fn print_side_by_side(boxes: &[TextBox], column_gap: &str) {
+/// Lay boxes next to each other, separated by `column_gap`, one newline-ended
+/// line per row. Shorter boxes are padded with blank space so the columns
+/// stay aligned.
+pub fn side_by_side(boxes: &[TextBox], column_gap: &str) -> String {
     let tallest_box_height = boxes.iter().map(|b| b.lines.len()).max().unwrap_or(0);
+    let mut output = String::new();
 
     for line_index in 0..tallest_box_height {
-        let row = boxes
-            .iter()
-            .map(|b| match b.lines.get(line_index) {
-                Some(line) => line.clone(),
-                None => " ".repeat(b.width),
-            })
-            .collect::<Vec<_>>()
-            .join(column_gap);
-        println!("{row}");
+        for (box_index, text_box) in boxes.iter().enumerate() {
+            if box_index > 0 {
+                output.push_str(column_gap);
+            }
+            match text_box.lines.get(line_index) {
+                Some(line) => output.push_str(line),
+                None => output.extend(std::iter::repeat_n(' ', text_box.width)),
+            }
+        }
+        output.push('\n');
     }
+    output
+}
+
+/// A horizontal rule as wide as the dashboard.
+pub fn divider() -> String {
+    "─".repeat(DASHBOARD_WIDTH)
+}
+
+/// Remove control characters (including terminal escape introducers) so
+/// untrusted text cannot move the cursor or recolor the screen.
+pub fn sanitize_label(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Horizontal bar of exactly `width` cells whose filled length is
 /// `value / largest_value`, drawn with eighth-of-a-cell precision.
 pub fn proportional_bar(value: u64, largest_value: u64, width: usize) -> String {
-    let total_eighths = width * EIGHTHS_PER_CELL;
+    let total_eighths = width.saturating_mul(EIGHTHS_PER_CELL);
 
     let mut filled_eighths = match largest_value {
         0 => 0,
@@ -74,7 +99,7 @@ pub fn proportional_bar(value: u64, largest_value: u64, width: usize) -> String 
         bar.push(PARTIAL_BLOCKS[leftover_eighths]);
     }
 
-    let empty_cells = width - bar.chars().count();
+    let empty_cells = width.saturating_sub(bar.chars().count());
     bar.push_str(&" ".repeat(empty_cells));
     bar
 }
@@ -84,7 +109,11 @@ pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     if text.chars().count() <= max_width {
         return text.to_string();
     }
-    let kept: String = text.chars().take(max_width - 1).collect();
+    // max_width == 0 leaves no room even for the ellipsis.
+    let Some(kept_width) = max_width.checked_sub(1) else {
+        return String::new();
+    };
+    let kept: String = text.chars().take(kept_width).collect();
     format!("{kept}…")
 }
 
@@ -137,6 +166,71 @@ mod tests {
     fn truncation_keeps_short_text_and_marks_cut_text() {
         assert_eq!(truncate_with_ellipsis("/about", 12), "/about");
         assert_eq!(truncate_with_ellipsis("/blog/rust-cli", 12), "/blog/rust-…");
+    }
+
+    #[test]
+    fn truncation_handles_zero_and_one_column() {
+        assert_eq!(truncate_with_ellipsis("abc", 0), "");
+        assert_eq!(truncate_with_ellipsis("", 0), "");
+        assert_eq!(truncate_with_ellipsis("abc", 1), "…");
+        assert_eq!(truncate_with_ellipsis("a", 1), "a");
+    }
+
+    #[test]
+    fn bar_of_zero_width_is_empty() {
+        assert_eq!(proportional_bar(5, 10, 0), "");
+    }
+
+    #[test]
+    fn tiny_box_widths_are_raised_to_the_minimum() {
+        for width in [0, 1, 2, 3, 4] {
+            let text_box = TextBox::new("Long title", &[String::new()], width);
+            let widths: Vec<usize> = text_box.lines.iter().map(|l| visible_width(l)).collect();
+            assert_eq!(widths, vec![MIN_BOX_WIDTH; 3], "width {width}");
+        }
+    }
+
+    #[test]
+    fn long_titles_are_cut_to_fit_the_border() {
+        let text_box = TextBox::new("A very long title indeed", &[], 12);
+        assert_eq!(visible_width(&text_box.lines[0]), 12);
+        assert!(text_box.lines[0].contains('…'));
+    }
+
+    #[test]
+    fn title_exactly_filling_the_border_is_kept() {
+        let text_box = TextBox::new("12345678", &[], 12);
+        assert_eq!(text_box.lines[0], "┌ 12345678 ┐");
+    }
+
+    #[test]
+    fn side_by_side_pads_shorter_boxes() {
+        let tall = TextBox::new("A", &["x".to_string()], 6);
+        let short = TextBox::new("B", &[], 6);
+        let output = side_by_side(&[tall, short], "  ");
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2], "└────┘        ");
+        let blank = TextBox::new("B", &[], 6);
+        let tall = TextBox::new("A", &["x".to_string(), "y".to_string()], 6);
+        let output = side_by_side(&[tall, blank], "  ");
+        assert!(output.lines().nth(3).unwrap().ends_with("        "));
+    }
+
+    #[test]
+    fn side_by_side_of_nothing_is_empty() {
+        assert_eq!(side_by_side(&[], "  "), "");
+    }
+
+    #[test]
+    fn divider_spans_the_dashboard() {
+        assert_eq!(divider().chars().count(), DASHBOARD_WIDTH);
+    }
+
+    #[test]
+    fn sanitize_label_strips_control_characters() {
+        assert_eq!(sanitize_label("/a\u{1b}[31mb\n\t\u{7}c"), "/a[31mbc");
+        assert_eq!(sanitize_label("plain é"), "plain é");
     }
 
     #[test]
